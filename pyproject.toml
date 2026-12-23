@@ -18,7 +18,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dora-openarm-kinematics"
-version = "0.2.1"
+version = "0.2.4"
 authors = [{name = "Enactic, Inc."}]
 description = "dora-rs nodes for forward and inverse kinematics on OpenArm"
 license = {text = "Apache-2.0"}
@@ -27,7 +27,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "dora-rs>=0.5.0",
-    "openarm-control>=0.2.0",
+    "openarm-control>=0.4.0",
     "pyarrow",
 ]
 
