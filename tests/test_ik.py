@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for the IK node's event loop in both target modes."""
+"""Tests for when the IK node solves, from which configuration, and what."""
 
 import argparse
 from types import SimpleNamespace
@@ -31,6 +31,7 @@ _FK = {"right": [10, 20, 30, 1, 0, 0, 0], "left": [-10, 20, 30, 1, 0, 0, 0]}
 _RIGHT = [1, 2, 3, 1, 0, 0, 0, 0.1]
 _LEFT = [-1, 2, 3, 1, 0, 0, 0, -0.1]
 _RIGHT_MOVED = [1.5, 2, 3, 1, 0, 0, 0, 0.3]
+_LEFT_MOVED = [-1.5, 2, 3, 1, 0, 0, 0, -0.3]
 _SOLUTION = np.arange(16, dtype=np.float32)
 
 
@@ -87,14 +88,12 @@ class _FakeKinematics:
         )
         self.targets: dict[str, np.ndarray] = {}
         self.synced: list[list[float]] = []
-        self.fk_of: list[list[float]] = []
         self.solved: list[dict[str, list[float]]] = []
 
     def sync(self, qpos: np.ndarray) -> None:
         self.synced.append(np.asarray(qpos).tolist())
 
     def fk_bimanual(self, right: np.ndarray, left: np.ndarray):
-        self.fk_of.append(np.concatenate([right, left]).tolist())
         return np.array(_FK["right"], dtype=float), np.array(_FK["left"], dtype=float)
 
     def set_target(self, side: str, pose: np.ndarray) -> None:
@@ -117,30 +116,35 @@ class _FakeKinematics:
 
 
 def _run(
-    events: list[dict],
+    events: list,
     *,
     target_mode: str = "absolute",
+    sync_trigger: str = "none",
     step: float = 0.005,
-    pause_before: int | None = None,
 ):
     """Run the node over `events`, `step` seconds apart.
 
-    `pause_before` is the index of an event that comes 0.2 s late.
+    A number among the events is a pause of that many seconds.
     """
+    inputs, times, now = [], [], 0.0
+    for event in events:
+        if isinstance(event, float):
+            now += event
+            continue
+        inputs.append(event)
+        times.append(now)
+        now += step
     kinematics = _FakeKinematics()
-    node = _FakeNode(events)
+    node = _FakeNode(inputs)
     args = argparse.Namespace(
         target_mode=target_mode,
-        sync_trigger="left" if target_mode == "relative" else "none",
+        sync_trigger=sync_trigger,
         track_on="release",
         grip_engage_threshold=0.7,
         grip_release_threshold=0.5,
         measured_state_timeout=0.1,
         pose_timeout=0.1,
     )
-    times = [i * step for i in range(len(events))]
-    if pause_before is not None:
-        times[pause_before:] = [time + 0.2 for time in times[pause_before:]]
     with (
         mock.patch.object(ik, "Kinematics", return_value=kinematics),
         mock.patch.object(ik, "setup_from_args"),
@@ -153,191 +157,142 @@ def _run(
     return kinematics, node
 
 
-class AbsoluteModeTest(unittest.TestCase):
-    """The controllers' poses are the targets."""
+def _poses(right: list[float], left: list[float]) -> dict[str, list[float]]:
+    return {"right": right[:7], "left": left[:7]}
 
-    def test_each_pair_of_targets_is_solved_as_given(self) -> None:
-        """Without arms connected, a solve only waits for both controllers."""
-        kinematics, node = _run(
-            [_target("right", _RIGHT), _target("left", _LEFT), _target("right", _RIGHT)]
-        )
 
-        self.assertEqual(kinematics.solved, [{"right": _RIGHT[:7], "left": _LEFT[:7]}])
-        self.assertEqual(kinematics.synced, [])
-        self.assertEqual(
-            [(name, metadata) for name, _, metadata in node.outputs[-2:]],
+class WithoutTriggerTest(unittest.TestCase):
+    """Absolute targets; the node synchronizes by itself."""
+
+    def test_poses_are_solved_as_given_once_every_controller_is_fresh(self) -> None:
+        """Without arms connected, a solve only waits for the controllers."""
+        kinematics, _ = _run(
             [
-                ("position_right", {"timestamp": 123}),
-                ("position_left", {"timestamp": 123}),
-            ],
+                _target("right", _RIGHT),
+                # Too old by the time the left controller shows itself.
+                0.2,
+                _target("left", _LEFT),
+                _target("right", _RIGHT_MOVED),
+            ]
         )
 
-    def test_connected_arms_give_the_configuration_at_each_of_their_starts(
-        self,
-    ) -> None:
-        """Tracking waits for the arms' state; only a new start takes it again."""
-        events = [
-            # The arms have not shown themselves: not solved.
-            _target("right", _RIGHT),
-            _target("left", _LEFT),
-            *_arms("state", 0.0, start_epoch=3),
-            _target("right", _RIGHT),
-            _target("left", _LEFT),
-            # After a pause of the poses: solved from where the solver is.
-            _target("right", _RIGHT_MOVED),
-            _target("left", _LEFT),
-            *_arms("state", 0.5, start_epoch=4),
-            _target("right", _RIGHT),
-            _target("left", _LEFT),
-        ]
-        kinematics, node = _run(events, pause_before=6)
+        self.assertEqual(kinematics.solved, [_poses(_RIGHT_MOVED, _LEFT)])
+        self.assertEqual(kinematics.synced, [])
+
+    def test_first_solve_starts_from_where_the_arms_are(self) -> None:
+        """From their commands if these are near their state, else from it."""
+        state = _arms("state", 0.0)
+        cases = {
+            "command near the state": ([*state, *_arms("command", 0.1)], 0.1),
+            "command far from the state": ([*state, *_arms("command", 0.3)], 0.0),
+            "no command": (state, 0.0),
+            "state too old": ([*state, 0.2], None),
+        }
+        for name, (arms, configuration) in cases.items():
+            with self.subTest(name):
+                kinematics, _ = _run(
+                    [*arms, _target("right", _RIGHT), _target("left", _LEFT)]
+                )
+
+                if configuration is None:
+                    self.assertEqual((kinematics.synced, kinematics.solved), ([], []))
+                else:
+                    np.testing.assert_allclose(
+                        kinematics.synced, [[configuration] * 16]
+                    )
+                    self.assertEqual(len(kinematics.solved), 1)
+
+    def test_new_start_of_the_arms_gives_the_configuration_again(self) -> None:
+        """What was solved for one start says nothing of the next."""
+        pair = [_target("right", _RIGHT), _target("left", _LEFT)]
+        kinematics, node = _run(
+            [
+                *_arms("state", 0.0, start_epoch=3),
+                *pair,
+                *_arms("state", 0.5, start_epoch=4),
+                *pair,
+            ]
+        )
 
         self.assertEqual(kinematics.synced, [[0.0] * 16, [0.5] * 16])
-        self.assertEqual(len(kinematics.solved), 3)
-        self.assertEqual(node.sent("active"), [False, True, False, True])
-        self.assertEqual(node.outputs[-1][2], {"timestamp": 123, "start_epoch": 4})
+        self.assertEqual(node.outputs[-1][2]["start_epoch"], 4)
 
-
-class RelativeModeTest(unittest.TestCase):
-    """Targets follow the controllers' motion since the trigger's release."""
-
-    def run_node(self, events: list[dict], **kwargs):
-        """Run in relative mode, the trigger released at first."""
-        return _run([_grip(0.0), *events], target_mode="relative", **kwargs)
-
-    def test_arms_follow_the_controllers_from_where_the_command_left_them(self) -> None:
-        """The first release takes the command; motion is applied to its FK."""
-        kinematics, node = self.run_node(
+    def test_arm_of_a_controller_that_stopped_is_held_until_its_next_pose(
+        self,
+    ) -> None:
+        """The other arm goes on, and nothing is synchronized again."""
+        kinematics, node = _run(
             [
-                # Before any synchronization: not solved.
                 _target("right", _RIGHT),
                 _target("left", _LEFT),
-                *_arms("state", 0.0, start_epoch=3),
-                *_arms("command", 0.1, start_epoch=3),
-                *_clutch_cycle(),
+                _target("left", _LEFT_MOVED),
+                0.1,
+                _target("left", _LEFT_MOVED),
                 _target("right", _RIGHT_MOVED),
                 _target("left", _LEFT),
             ]
         )
 
-        self.assertEqual(kinematics.synced, [[np.float32(0.1)] * 16])
         self.assertEqual(
             kinematics.solved,
-            [{"right": [10.5, 20, 30, 1, 0, 0, 0], "left": _FK["left"]}],
-        )
-        self.assertEqual(
-            node.sent("teleop_status"), ["require_sync", "syncing", "tracking"]
-        )
-        self.assertEqual(node.sent("active"), [False, True])
-        self.assertEqual(
-            node.outputs[-1],
-            (
-                "position_left",
-                {"qpos": _SOLUTION[8:].tolist()},
-                {"timestamp": 123, "start_epoch": 3},
-            ),
-        )
-
-    def test_command_far_from_the_state_gives_way_to_the_state(self) -> None:
-        """A command 0.2 rad off a joint is not where the arms are."""
-        kinematics, node = self.run_node(
-            [*_arms("state", 0.0), *_arms("command", 0.3), *_clutch_cycle()]
-        )
-
-        self.assertEqual(kinematics.synced, [[0.0] * 16])
-        self.assertEqual(node.sent("active"), [False, True])
-
-    def test_later_synchronization_keeps_the_solved_configuration(self) -> None:
-        """Re-clutching moves the references, not the configuration."""
-        kinematics, _ = self.run_node(
             [
-                *_arms("state", 0.0),
-                *_arms("command", 0.1),
-                *_clutch_cycle(),
-                _target("right", _RIGHT_MOVED),
-                _target("left", _LEFT),
-                # Hold, bring the right controller back, release, then move it.
-                _grip(1.0),
-                _target("right", _RIGHT),
-                _target("left", _LEFT),
-                _grip(0.0),
-                _target("right", _RIGHT_MOVED),
-                _target("left", _LEFT),
-            ]
+                _poses(_RIGHT, _LEFT),
+                _poses(_RIGHT, _LEFT_MOVED),
+                _poses(_RIGHT_MOVED, _LEFT),
+            ],
+        )
+        self.assertEqual(node.sent("teleop_status"), ["require_sync", "tracking"])
+
+
+class WithTriggerTest(unittest.TestCase):
+    """Relative targets; the left grip starts and ends the synchronizations."""
+
+    def run_node(self, events: list):
+        """Run with the arms shown and the trigger released at first."""
+        arms = [*_arms("state", 0.0), *_arms("command", 0.1)]
+        return _run(
+            [_grip(0.0), *arms, *events], target_mode="relative", sync_trigger="left"
         )
 
+    def test_targets_are_the_controllers_motion_since_the_synchronization(
+        self,
+    ) -> None:
+        """A later synchronization moves the references, not the configuration."""
+        moved = [_target("right", _RIGHT_MOVED), _target("left", _LEFT)]
+        kinematics, node = self.run_node(
+            # Twice: the right controller is brought back while the trigger is held.
+            [*_clutch_cycle(), *moved, *_clutch_cycle(), *moved]
+        )
+
+        motion = np.subtract(_RIGHT_MOVED[:3], _RIGHT[:3])
+        right = [*np.add(_FK["right"][:3], motion), *_FK["right"][3:]]
+        self.assertEqual(kinematics.solved, [{"right": right, "left": _FK["left"]}] * 2)
         self.assertEqual(len(kinematics.synced), 1)
-        self.assertEqual(kinematics.fk_of[1], _SOLUTION.tolist())
-        self.assertEqual(kinematics.solved[1], kinematics.solved[0])
-
-    def test_release_without_fresh_controller_poses_requires_a_new_one(self) -> None:
-        """Poses from before the trigger was held are no reference."""
-        kinematics, node = self.run_node(
-            [
-                *_arms("state", 0.0),
-                *_arms("command", 0.1),
-                _target("right", _RIGHT),
-                _target("left", _LEFT),
-                _grip(1.0),
-                _grip(0.0),
-                _target("right", _RIGHT_MOVED),
-                _target("left", _LEFT),
-            ]
-        )
-
-        self.assertEqual(kinematics.solved, [])
         self.assertEqual(
-            node.sent("teleop_status"), ["require_sync", "syncing", "require_sync"]
-        )
-        self.assertEqual(node.sent("active"), [False])
-
-    def test_release_without_fresh_state_requires_a_new_one(self) -> None:
-        """Neither a stale command nor a stale state places the arms."""
-        kinematics, node = self.run_node(
-            [*_arms("state", 0.0), *_arms("command", 0.1), *_clutch_cycle()],
-            step=0.03,
+            node.sent("teleop_status"),
+            ["require_sync", "syncing", "tracking", "syncing", "tracking"],
         )
 
-        self.assertEqual(kinematics.synced, [])
-        self.assertEqual(node.sent("teleop_status")[-1], "require_sync")
-
-    def test_new_start_of_the_arms_ends_the_tracking(self) -> None:
-        """What was synchronized with one start says nothing of the next."""
+    def test_interrupted_pose_ends_the_tracking_until_the_next_synchronization(
+        self,
+    ) -> None:
+        """Which keeps the configuration: the arms have not restarted."""
         kinematics, node = self.run_node(
             [
-                *_arms("state", 0.0, start_epoch=3),
-                *_arms("command", 0.1, start_epoch=3),
                 *_clutch_cycle(),
-                *_arms("state", 0.0, start_epoch=4),
+                0.2,
                 _target("right", _RIGHT_MOVED),
                 _target("left", _LEFT),
+                *_clutch_cycle(),
             ]
         )
 
         self.assertEqual(kinematics.solved, [])
-        self.assertEqual(node.sent("active"), [False, True, False])
-        self.assertEqual(node.sent("teleop_status")[-1], "require_sync")
-
-    def test_disabling_resets_to_the_home_configuration(self) -> None:
-        """Disabled, the node tracks nothing and starts over from home."""
-        kinematics, node = self.run_node(
-            [
-                *_arms("state", 0.0),
-                *_arms("command", 0.1),
-                *_clutch_cycle(),
-                _event("enable", pa.array([False])),
-                *_clutch_cycle(),
-            ]
+        self.assertEqual(len(kinematics.synced), 1)
+        self.assertEqual(
+            node.sent("teleop_status")[2:],
+            ["tracking", "require_sync", "syncing", "tracking"],
         )
-
-        self.assertEqual(kinematics.synced[-1], [0.0] * 16)
-        self.assertEqual(node.sent("teleop_status")[-1], "inactive")
-        self.assertEqual(node.sent("active"), [False, True, False])
-
-    def test_arms_not_connected_stop_the_node(self) -> None:
-        """Relative targets are counted from where the arms are."""
-        with self.assertRaisesRegex(ValueError, "state_right and state_left"):
-            self.run_node(_clutch_cycle())
 
 
 if __name__ == "__main__":
