@@ -39,6 +39,8 @@ The node emits `status: ["ready"]` at startup. No `tick` input is needed. Limits
 
 #### Synchronization and tracking
 
+The full description of the node is in [docs/ik.md](docs/ik.md).
+
 The arms follow the controllers from a synchronization until a fault:
 
 1. `require_sync`: no pose is solved.
