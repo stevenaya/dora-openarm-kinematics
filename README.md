@@ -39,34 +39,34 @@ The node emits `status: ["ready"]` at startup. No `tick` input is needed. Limits
 
 #### Synchronization and tracking
 
-The arms follow the controllers between a synchronization and a failure:
+The arms follow the controllers from a synchronization until a failure:
 
-1. `require_sync`: nothing is solved.
+1. `require_sync`: no pose is solved.
 2. A synchronization takes the IK configuration from the arms, if `state_right` and `state_left` are connected:
-   - from the commands, when both arms' commands and states are fresh and no arm joint's command is more than 0.2 rad from its state;
+   - from the commands, when both arms' commands and states are fresh and no arm joint's command differs from its state by more than 0.2 rad;
    - otherwise from the measured states, which must be fresh.
 
-   Without the arms connected, the configuration stays where the solver left it; `--target-mode relative` does not start without them.
+   With the arms not connected, the configuration remains as the solver left it; `--target-mode relative` requires them and does not start without them.
 3. `tracking`: each new pose of every controller is solved.
-4. Tracking ends, and a new synchronization is required, when the `start_epoch` on `state_*` or `command_*` differs from the one before: the arms started anew. The position outputs carry the `start_epoch` last received.
+4. Tracking ends, and a new synchronization is required, when the `start_epoch` on `state_*` or `command_*` differs from the preceding one: the arms have restarted. The position outputs carry the `start_epoch` last received.
 
-`--target-mode` selects what a synchronization is and what the targets are:
+`--target-mode` selects how a synchronization occurs and how the targets are formed:
 
-- `absolute` (default): a synchronization happens by itself as soon as every controller has sent a pose. The controllers' poses are the targets.
-- `relative`: a synchronization lasts while the sync trigger, a grip, is held (`syncing`); the arms do not move and the controllers can be placed freely. When the trigger is released, each controller pose becomes the reference of its end-effector pose. From then on each controller's translation and rotation from its reference are applied to the end effector, and the gripper value passes through. A synchronization that ends without a fresh pose of each controller sent during it, or without the fresh state it needs, returns to `require_sync`. With `--track-on press` the trigger's positions swap: a synchronization lasts while it is released, and the arms track while it is held.
+- `absolute` (default): a synchronization occurs automatically as soon as every controller has sent a pose. The controllers' poses are the targets.
+- `relative`: a synchronization lasts while the sync trigger, a grip, is held (`syncing`); the arms hold their position and the controllers can be repositioned freely. When the trigger is released, each controller pose becomes the reference of its end-effector pose. From then on, each controller's translation and rotation relative to its reference are applied to the end effector, and the gripper value is passed through. A synchronization that is completed without a fresh pose of each controller sent during it, or without the fresh state it requires, returns to `require_sync`. With `--track-on press` the trigger's positions are exchanged: a synchronization lasts while the trigger is released, and the arms track while it is held.
 
-In relative mode only the first synchronization takes the configuration from the arms; later ones keep the solved configuration, so re-clutching moves only the references. Holding `force_state_sync` during a synchronization takes it from the measured states again.
+In relative mode only the first synchronization takes the configuration from the arms; later ones retain the solved configuration, so that re-clutching changes only the references. Holding `force_state_sync` during a synchronization takes the configuration from the measured states again.
 
-Each change of `enable`, and its first value, resets the node to its initial configuration; while disabled the status is `inactive`.
+The first value of `enable`, and each change of it, resets the node to its initial configuration; while disabled, the status is `inactive`.
 
 | Option | Purpose |
 |---|---|
 | `--target-mode` | `absolute` (default) or `relative`. |
-| `--measured-state-timeout` | Lifetime of a state or a command, in seconds (default: 0.1). |
-| `--sync-trigger` | Relative mode: grip that is the sync trigger, `left` (default), `right`, or `both`. |
+| `--measured-state-timeout` | Period for which a state or a command is fresh, in seconds (default: 0.1). |
+| `--sync-trigger` | Relative mode: the grip that constitutes the sync trigger, `left` (default), `right`, or `both`. |
 | `--track-on` | Relative mode: `release` (default) synchronizes while the trigger is held and tracks from its release; `press` synchronizes while it is released and tracks while it is held. |
-| `--grip-engage-threshold`, `--grip-release-threshold` | Relative mode: grip values at which the trigger counts as pressed (default: 0.7) and as released (default: 0.5). |
-| `--relative-input-timeout` | Relative mode: lifetime of a controller pose when a synchronization ends, in seconds (default: 0.1). |
+| `--grip-engage-threshold`, `--grip-release-threshold` | Relative mode: grip values at which the trigger is regarded as pressed (default: 0.7) and as released (default: 0.5). |
+| `--relative-input-timeout` | Relative mode: maximum age of a controller pose when a synchronization is completed, in seconds (default: 0.1). |
 
 ## Configuration
 
