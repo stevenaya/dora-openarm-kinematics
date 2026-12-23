@@ -33,8 +33,8 @@ class Clutch:
       release - synchronize while it is held, track from its release
       press   - synchronize while it is released, track from its press
 
-    Without a trigger no grip starts a synchronization; the owner calls
-    ``track()`` when it has done one itself.
+    Without a trigger no grip starts a synchronization; the owner does one
+    by itself, in the mode ``choose_sync_mode()`` gives, and calls ``track()``.
 
     The start of a synchronization chooses where the arms' configuration is
     taken from at its end (``sync_mode``):
@@ -83,6 +83,17 @@ class Clutch:
         """Whether the arms follow the targets."""
         return self.status == "tracking"
 
+    @property
+    def has_trigger(self) -> bool:
+        """Whether a grip starts and ends the synchronizations."""
+        return bool(self._trigger_sides)
+
+    def choose_sync_mode(self) -> str:
+        """Say where a synchronization starting now takes the configuration from."""
+        if self._force_state:
+            return "state"
+        return "command" if self._first else "reference"
+
     def grip(self, side: str, value: float) -> str | None:
         """Take a grip value; say when a synchronization ``started`` or ``ended``.
 
@@ -100,11 +111,7 @@ class Clutch:
             return None
         synchronizing = held == self._sync_while_held
         if synchronizing and self.status != "syncing":
-            if self._force_state:
-                self.sync_mode = "state"
-            else:
-                self.sync_mode = "command" if self._first else "reference"
-            self._first = False
+            self.sync_mode = self.choose_sync_mode()
             self.status = "syncing"
             return "started"
         if not synchronizing and self.status == "syncing":
@@ -113,7 +120,12 @@ class Clutch:
 
     def track(self) -> None:
         """Begin tracking: this synchronization is done."""
+        self._first = False
         self.status = "tracking"
+
+    def wait(self) -> None:
+        """Stop tracking until the next synchronization, which is no first one."""
+        self.status = "require_sync"
 
     def force_state(self, pressed: bool) -> None:
         """Take the force-state button; pressing it turns a synchronization to state."""

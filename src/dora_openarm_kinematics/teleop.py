@@ -27,6 +27,8 @@ from dora_openarm_kinematics.relative_target import RelativeTargetMapper
 # A command further than this from the measured state, on any arm joint, is not
 # taken as the arms' configuration (rad).
 _COMMAND_STATE_MAX_DELTA = 0.2
+# What is waited for is said again this often (s).
+_NOTICE_PERIOD = 2.0
 _SLICES = {"right": slice(0, 8), "left": slice(8, 16)}
 
 
@@ -48,17 +50,27 @@ def _qpos(value: pa.Array, name: str) -> np.ndarray:
 class Teleop:
     """Decide when controller poses are solved, from which configuration, and as what.
 
-    Both target modes go the same way: a synchronization takes the IK
-    configuration from the arms, then the arms track the controllers until
-    something fails and a new synchronization is required.
+    A synchronization takes the IK configuration, then the arms track the
+    controllers until a fault requires a new one. Two options shape it:
 
-    absolute - a synchronization happens by itself once every controller
-               has sent a pose; the poses are the targets. Only a new start of
-               the arms, or ``enable``, requires another.
-    relative - a synchronization lasts while the sync trigger is held, or
-               while it is released (``--track-on``); at its end each
-               controller pose becomes the reference of its end-effector pose,
-               and the controllers' motion is the targets'.
+    ``--sync-trigger`` - when a synchronization starts and ends:
+      none  - by itself, as soon as one is required and can be done
+      a grip - while the trigger is held, or released (``--track-on``)
+    ``--target-mode`` - what the controllers' poses are:
+      absolute - the targets
+      relative - at the end of a synchronization each pose becomes the
+                 reference of its end-effector pose; the controllers' motion
+                 from there is the targets'. It needs a trigger.
+
+    Every synchronization ends the same way: each controller must have a fresh
+    pose, the configuration is taken (clutch.py says from where), and tracking
+    begins. A synchronization that cannot end so requires a new one.
+
+    While tracking, a controller whose pose grows old needs a synchronization
+    to be followed again. With a trigger that is the next one: the tracking
+    ends for every arm, and the status says a synchronization is required.
+    Without one it happens as soon as the controller sends a pose: until then
+    its arm is held where it is and the others go on.
 
     The configuration is taken from the arms only if their ``state_*`` inputs
     are connected. Otherwise it stays where the solver left it; relative mode
@@ -67,7 +79,7 @@ class Teleop:
 
     def __init__(self, kin, node, args) -> None:
         """Start waiting for the first synchronization."""
-        for name in ("measured_state_timeout", "relative_input_timeout"):
+        for name in ("measured_state_timeout", "pose_timeout"):
             value = getattr(args, name)
             if not np.isfinite(value) or value <= 0.0:
                 raise ValueError(f"--{name.replace('_', '-')} must be positive")
@@ -75,11 +87,15 @@ class Teleop:
         self._node = node
         self._sides = list(kin.setup.sides)
         self._state_timeout = args.measured_state_timeout
-        self._pose_timeout = args.relative_input_timeout
+        self._pose_timeout = args.pose_timeout
         relative = args.target_mode == "relative"
+        trigger = None if args.sync_trigger == "none" else args.sync_trigger
+        if relative and trigger is None:
+            # Without a trigger nothing says when the references are taken.
+            raise ValueError("--target-mode relative needs a --sync-trigger")
         self._mapper = RelativeTargetMapper() if relative else None
         self._clutch = Clutch(
-            args.sync_trigger if relative else None,
+            trigger,
             args.grip_engage_threshold,
             args.grip_release_threshold,
             args.track_on,
@@ -107,11 +123,13 @@ class Teleop:
         self._pose_at: dict[str, float] = {}
         # Sides whose pose arrived since the last solve.
         self._fresh: set[str] = set()
+        # Without a trigger: sides held where they are until their next pose.
+        self._held: set[str] = set()
         self._sync_started_at = 0.0
         self._epoch: int | None = None
         self._enable_received = False
-        # What an absolute synchronization last waited for, to say it once.
-        self._waiting_for: list[str] = []
+        # When each thing waited for was last said.
+        self._noticed: dict[str, float] = {}
         self._published: dict[str, object] = {}
         self._publish()
 
@@ -149,16 +167,26 @@ class Teleop:
     def targets(
         self, side: str, pose: np.ndarray, now: float
     ) -> dict[str, np.ndarray] | None:
-        """Take a controller pose; return every arm's target when one is due."""
+        """Take a controller pose; return the arms' targets when a solve is due."""
+        interrupted = self._interrupted(side, now)
         self._poses[side] = pose.copy()
         self._pose_at[side] = now
         self._fresh.add(side)
-        if self._mapper is None and self._clutch.status == "require_sync":
+        clutch = self._clutch
+        if clutch.status == "require_sync" and not clutch.has_trigger:
             self._sync_by_itself(now)
+        elif clutch.tracking and interrupted and clutch.has_trigger:
+            stopped = "; ".join(f"{s} controller pose stopped" for s in interrupted)
+            print(f"[ik] Synchronization required: {stopped}", flush=True)
+            clutch.wait()
+        elif clutch.tracking:
+            self._hold(interrupted, side, now)
         targets = None
-        if self._clutch.tracking and self._fresh.issuperset(self._sides):
-            self._fresh.clear()
-            targets = self._map_poses()
+        if clutch.tracking:
+            following = [s for s in self._sides if s not in self._held]
+            if self._fresh.issuperset(following):
+                self._fresh.clear()
+                targets = self._map_poses(following)
         self._publish()
         return targets
 
@@ -178,38 +206,87 @@ class Teleop:
 
     # ── synchronization ──────────────────────────────────────────────────────
 
-    def _sync_by_itself(self, now: float) -> None:
-        """Absolute mode: track as soon as the controllers and the arms allow."""
-        if len(self._poses) < len(self._sides):
-            return
-        reasons = self._take_configuration("command", now)
-        if not reasons:
-            self._clutch.track()
-        elif reasons != self._waiting_for:
-            print("[ik] Waiting: " + "; ".join(reasons), flush=True)
-        self._waiting_for = reasons
+    def _synchronize(self, mode: str, now: float, since: float = -np.inf) -> list[str]:
+        """End a synchronization and track; say why if it cannot be.
 
-    def _end_trigger_sync(self, now: float) -> None:
-        """Relative mode, the trigger moved to tracking: take the references."""
+        Each controller needs a fresh pose, sent no earlier than `since`.
+        """
         reasons = []
         for side in self._sides:
             at = self._pose_at.get(side)
-            if at is None or at < self._sync_started_at:
-                reasons.append(f"no {side} controller pose during the synchronization")
+            if at is None or at < since:
+                reasons.append(f"no {side} controller pose")
             elif now - at > self._pose_timeout:
                 reasons.append(f"{side} controller pose is {now - at:.3f}s old")
-        reasons = reasons or self._take_configuration(self._clutch.sync_mode, now)
-        if not reasons:
+        reasons = reasons or self._take_configuration(mode, now)
+        if not reasons and self._mapper is not None:
             try:
                 self._take_references()
             except (RuntimeError, ValueError) as exc:
                 reasons = [str(exc)]
+        if not reasons:
+            self._held.clear()
+            self._noticed.clear()
+            self._clutch.track()
+        return reasons
+
+    def _sync_by_itself(self, now: float) -> None:
+        """Without a trigger: synchronize as soon as it can be done."""
+        reasons = self._synchronize(self._clutch.choose_sync_mode(), now)
+        if reasons:
+            # An age or a distance changes at every pose; what is waited for does not.
+            waiting_for = "; ".join(reason.split(" is ")[0] for reason in reasons)
+            self._notice(waiting_for, "[ik] Waiting: " + "; ".join(reasons), now)
+
+    def _end_trigger_sync(self, now: float) -> None:
+        """End the synchronization the trigger started: it moved to tracking."""
+        reasons = self._synchronize(self._clutch.sync_mode, now, self._sync_started_at)
         if reasons:
             self._fault(reasons)
-            return
-        # The poses shown during the synchronization are no targets.
-        self._fresh.clear()
-        self._clutch.track()
+        else:
+            # The poses shown during the synchronization are no targets.
+            self._fresh.clear()
+
+    # ── interrupted poses ────────────────────────────────────────────────────
+
+    def _interrupted(self, arrived: str, now: float) -> list[str]:
+        """Say whose pose grew old, as the pose of `arrived` comes in.
+
+        Its own side, if this pose comes too long after the one before it; the
+        other sides, if it already sent one that still waits for theirs.
+        """
+        awaited = arrived in self._fresh
+        return [
+            side
+            for side in self._sides
+            if (side == arrived or awaited)
+            and now - self._pose_at.get(side, now) > self._pose_timeout
+        ]
+
+    def _hold(self, interrupted: list[str], arrived: str, now: float) -> None:
+        """Without a trigger: hold the interrupted arms until their next pose."""
+        if arrived in self._held:
+            self._held.discard(arrived)
+            self._noticed.pop(arrived, None)
+            print(f"[ik] The {arrived} arm follows its controller again.", flush=True)
+        self._held.update(side for side in interrupted if side != arrived)
+        for side in self._sides:
+            if side in self._held:
+                age = now - self._pose_at[side]
+                self._notice(
+                    side,
+                    f"[ik] Holding the {side} arm until its controller sends a "
+                    f"pose: the last is {age:.3f}s old.",
+                    now,
+                )
+
+    def _notice(self, topic: str, text: str, now: float) -> None:
+        """Print `text` when its topic is new, and again every period."""
+        if now - self._noticed.get(topic, -np.inf) >= _NOTICE_PERIOD:
+            self._noticed[topic] = now
+            print(text, flush=True)
+
+    # ── configuration and references ─────────────────────────────────────────
 
     def _take_configuration(self, mode: str, now: float) -> list[str]:
         """Take the IK configuration from the arms; say why if it cannot be.
@@ -253,14 +330,12 @@ class Teleop:
             fk.get("left"),
         )
 
-    def _map_poses(self) -> dict[str, np.ndarray] | None:
-        """Turn the controllers' poses into the arms' targets."""
+    def _map_poses(self, sides: list[str]) -> dict[str, np.ndarray] | None:
+        """Turn the poses of the controllers of `sides` into their arms' targets."""
         if self._mapper is None:
-            return {side: self._poses[side] for side in self._sides}
+            return {side: self._poses[side] for side in sides}
         try:
-            return {
-                side: self._mapper.map(side, self._poses[side]) for side in self._sides
-            }
+            return {side: self._mapper.map(side, self._poses[side]) for side in sides}
         except (RuntimeError, ValueError) as exc:
             self._fault([str(exc)])
             return None
@@ -360,6 +435,8 @@ class Teleop:
         self._poses.clear()
         self._pose_at.clear()
         self._fresh.clear()
+        self._held.clear()
+        self._noticed.clear()
         if self._mapper is not None:
             self._mapper.reset()
         self._kin.clear_measured_state()

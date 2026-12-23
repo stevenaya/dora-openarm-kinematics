@@ -131,12 +131,12 @@ def _run(
     node = _FakeNode(events)
     args = argparse.Namespace(
         target_mode=target_mode,
-        sync_trigger="left",
+        sync_trigger="left" if target_mode == "relative" else "none",
         track_on="release",
         grip_engage_threshold=0.7,
         grip_release_threshold=0.5,
         measured_state_timeout=0.1,
-        relative_input_timeout=0.1,
+        pose_timeout=0.1,
     )
     times = [i * step for i in range(len(events))]
     if pause_before is not None:

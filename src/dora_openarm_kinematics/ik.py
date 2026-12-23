@@ -28,10 +28,10 @@ Inputs:
   command_right, command_left – optional [{"qpos": float32[8]}] last command
                                 the arm took, preferred to the state
   enable           – optional bool[1]; absent means enabled
-  grip_right, grip_left – float[1] grip values; the sync trigger of
-                          ``--target-mode relative``
-  force_state_sync – optional bool[1] button of ``--target-mode relative``;
-                     synchronize from the measured state
+  grip_right, grip_left – float[1] grip values; the sync trigger named by
+                          ``--sync-trigger``
+  force_state_sync – optional bool[1] button; synchronize from the measured
+                     state
   Flat float32 arrays are also accepted for targets, states and commands.
 
 Outputs:
@@ -134,8 +134,8 @@ def main() -> None:
         default="absolute",
         help=(
             "absolute: the controllers' poses are the targets. relative: the "
-            "controllers' motion since the sync trigger was released is the "
-            "targets' (default: absolute)"
+            "controllers' motion since the last synchronization is the "
+            "targets'; needs a --sync-trigger (default: absolute)"
         ),
     )
     parser.add_argument(
@@ -144,14 +144,26 @@ def main() -> None:
         default=0.1,
         help="Lifetime of a measured state or a command, in seconds (default: 0.1)",
     )
-    relative = parser.add_argument_group("relative target mode")
-    relative.add_argument(
-        "--sync-trigger",
-        choices=("left", "right", "both"),
-        default="left",
-        help="Grip(s) that are the sync trigger (default: left)",
+    parser.add_argument(
+        "--pose-timeout",
+        type=float,
+        default=0.1,
+        help=(
+            "Lifetime of a controller pose, in seconds: an arm starts to "
+            "track, and goes on tracking, only with a fresh one (default: 0.1)"
+        ),
     )
-    relative.add_argument(
+    trigger = parser.add_argument_group("sync trigger")
+    trigger.add_argument(
+        "--sync-trigger",
+        choices=("none", "left", "right", "both"),
+        default="none",
+        help=(
+            "Grip(s) that start and end a synchronization. none: a "
+            "synchronization happens by itself (default: none)"
+        ),
+    )
+    trigger.add_argument(
         "--track-on",
         choices=("release", "press"),
         default="release",
@@ -161,26 +173,17 @@ def main() -> None:
             "it is held (default: release)"
         ),
     )
-    relative.add_argument(
+    trigger.add_argument(
         "--grip-engage-threshold",
         type=float,
         default=0.7,
         help="Grip value from which the trigger is pressed (default: 0.7)",
     )
-    relative.add_argument(
+    trigger.add_argument(
         "--grip-release-threshold",
         type=float,
         default=0.5,
         help="Grip value down to which the trigger is released (default: 0.5)",
-    )
-    relative.add_argument(
-        "--relative-input-timeout",
-        type=float,
-        default=0.1,
-        help=(
-            "Lifetime of a controller pose when a synchronization ends, "
-            "in seconds (default: 0.1)"
-        ),
     )
     args = parser.parse_args()
     _run(args)

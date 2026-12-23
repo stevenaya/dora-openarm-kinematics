@@ -39,10 +39,10 @@ The node emits `status: ["ready"]` at startup. No `tick` input is needed. Limits
 
 #### Synchronization and tracking
 
-The arms follow the controllers from a synchronization until a failure:
+The arms follow the controllers from a synchronization until a fault:
 
 1. `require_sync`: no pose is solved.
-2. A synchronization takes the IK configuration from the arms, if `state_right` and `state_left` are connected:
+2. A synchronization is completed only if every controller has a fresh pose. It takes the IK configuration from the arms, if `state_right` and `state_left` are connected:
    - from the commands, when both arms' commands and states are fresh and no arm joint's command differs from its state by more than 0.2 rad;
    - otherwise from the measured states, which must be fresh.
 
@@ -50,12 +50,22 @@ The arms follow the controllers from a synchronization until a failure:
 3. `tracking`: each new pose of every controller is solved.
 4. Tracking ends, and a new synchronization is required, when the `start_epoch` on `state_*` or `command_*` differs from the preceding one: the arms have restarted. The position outputs carry the `start_epoch` last received.
 
-`--target-mode` selects how a synchronization occurs and how the targets are formed:
+`--sync-trigger` selects when a synchronization starts and ends:
 
-- `absolute` (default): a synchronization occurs automatically as soon as every controller has sent a pose. The controllers' poses are the targets.
-- `relative`: a synchronization lasts while the sync trigger, a grip, is held (`syncing`); the arms hold their position and the controllers can be repositioned freely. When the trigger is released, each controller pose becomes the reference of its end-effector pose. From then on, each controller's translation and rotation relative to its reference are applied to the end effector, and the gripper value is passed through. A synchronization that is completed without a fresh pose of each controller sent during it, or without the fresh state it requires, returns to `require_sync`. With `--track-on press` the trigger's positions are exchanged: a synchronization lasts while the trigger is released, and the arms track while it is held.
+- `none` (default): a synchronization occurs automatically as soon as one is required and can be completed. While it cannot, the node reports every 2 s what it waits for.
+- `left`, `right` or `both`: a synchronization lasts while the sync trigger, a grip, is held (`syncing`); the arms hold their position and the controllers can be repositioned freely. It is completed when the trigger is released. A synchronization that is completed without a fresh pose of each controller sent during it, or without the fresh state it requires, returns to `require_sync`. With `--track-on press` the trigger's positions are exchanged: a synchronization lasts while the trigger is released, and the arms track while it is held.
 
-In relative mode only the first synchronization takes the configuration from the arms; later ones retain the solved configuration, so that re-clutching changes only the references. Holding `force_state_sync` during a synchronization takes the configuration from the measured states again.
+`--target-mode` selects how the targets are formed:
+
+- `absolute` (default): the controllers' poses are the targets. With a sync trigger, the arms do not move before the first synchronization and then approach the controllers' poses.
+- `relative`: when a synchronization is completed, each controller pose becomes the reference of its end-effector pose. From then on, each controller's translation and rotation relative to its reference are applied to the end effector, and the gripper value is passed through. This mode requires a sync trigger.
+
+Only the first synchronization after a restart of the arms or a reset takes the configuration from the arms; later ones retain the solved configuration, so that re-clutching changes only the references. Holding `force_state_sync` during a synchronization takes the configuration from the measured states again.
+
+While tracking, a controller's pose is regarded as interrupted when it becomes older than `--pose-timeout` while the other controller continues to send, or when two successive poses of that controller are more than `--pose-timeout` apart. A controller whose pose was interrupted is tracked again only after a synchronization:
+
+- With a sync trigger, tracking ends for both arms and the status returns to `require_sync`. The next synchronization retains the solved configuration.
+- With `none`, the synchronization occurs as soon as the controller sends a pose. Until then its arm is held in place and the other arm continues to track; the node reports every 2 s which arm is held.
 
 The first value of `enable`, and each change of it, resets the node to its initial configuration; while disabled, the status is `inactive`.
 
@@ -63,10 +73,10 @@ The first value of `enable`, and each change of it, resets the node to its initi
 |---|---|
 | `--target-mode` | `absolute` (default) or `relative`. |
 | `--measured-state-timeout` | Period for which a state or a command is fresh, in seconds (default: 0.1). |
-| `--sync-trigger` | Relative mode: the grip that constitutes the sync trigger, `left` (default), `right`, or `both`. |
-| `--track-on` | Relative mode: `release` (default) synchronizes while the trigger is held and tracks from its release; `press` synchronizes while it is released and tracks while it is held. |
-| `--grip-engage-threshold`, `--grip-release-threshold` | Relative mode: grip values at which the trigger is regarded as pressed (default: 0.7) and as released (default: 0.5). |
-| `--relative-input-timeout` | Relative mode: maximum age of a controller pose when a synchronization is completed, in seconds (default: 0.1). |
+| `--pose-timeout` | Period for which a controller pose is fresh, in seconds (default: 0.1). |
+| `--sync-trigger` | The grip that constitutes the sync trigger: `none` (default), `left`, `right`, or `both`. |
+| `--track-on` | With a sync trigger: `release` (default) synchronizes while the trigger is held and tracks from its release; `press` synchronizes while it is released and tracks while it is held. |
+| `--grip-engage-threshold`, `--grip-release-threshold` | With a sync trigger: grip values at which the trigger is regarded as pressed (default: 0.7) and as released (default: 0.5). |
 
 ## Configuration
 
