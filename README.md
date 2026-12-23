@@ -32,10 +32,41 @@ Solves joint angles from EE pose targets using mink's QP-based differential IK. 
 
 | | |
 |---|---|
-| **Inputs** | `target_right`, `target_left` `[{"pose": float32[8]}]` — `[px, py, pz, qw, qx, qy, qz, gripper_value]`; `position` `[{"qpos": float32[16]}]` — optional joint-state sync, right[8] followed by left[8] (flat arrays also accepted) |
-| **Outputs** | `position_right`, `position_left` `[{"qpos": float32[8]}]` |
+| **Inputs** | `target_right`, `target_left` `[{"pose": float32[8]}]` — `[px, py, pz, qw, qx, qy, qz, gripper_value]` (flat arrays also accepted); optional `state_right`, `state_left` `[{"qpos": float32[8], ...}]` — measured arm state; optional `command_right`, `command_left` `[{"qpos": float32[8]}]` — the last command each arm took; optional `enable` `bool[1]`; `grip_right`, `grip_left` `float32[1]` and optional `force_state_sync` `bool[1]` — relative target mode only |
+| **Outputs** | `position_right`, `position_left` `[{"qpos": float32[8]}]`; `active` `bool[1]` — true while the arms follow the controllers; `teleop_status` `string[1]` — `inactive`, `require_sync`, `syncing`, or `tracking` |
 
-The node emits `status: ["ready"]` at startup. In bimanual mode, a solve waits for a new target from each arm. No `tick` input is needed. Limits use the internal IK configuration; the optional `position` input synchronizes that configuration.
+The node emits `status: ["ready"]` at startup. No `tick` input is needed. Limits use the internal IK configuration, and the measured state while `state_*` is connected and fresh.
+
+#### Synchronization and tracking
+
+The arms follow the controllers between a synchronization and a failure:
+
+1. `require_sync`: nothing is solved.
+2. A synchronization takes the IK configuration from the arms, if `state_right` and `state_left` are connected:
+   - from the commands, when both arms' commands and states are fresh and no arm joint's command is more than 0.2 rad from its state;
+   - otherwise from the measured states, which must be fresh.
+
+   Without the arms connected, the configuration stays where the solver left it; `--target-mode relative` does not start without them.
+3. `tracking`: each new pose of every controller is solved.
+4. Tracking ends, and a new synchronization is required, when the `start_epoch` on `state_*` or `command_*` differs from the one before: the arms started anew. The position outputs carry the `start_epoch` last received.
+
+`--target-mode` selects what a synchronization is and what the targets are:
+
+- `absolute` (default): a synchronization happens by itself as soon as every controller has sent a pose. The controllers' poses are the targets.
+- `relative`: a synchronization lasts while the sync trigger, a grip, is held (`syncing`); the arms do not move and the controllers can be placed freely. When the trigger is released, each controller pose becomes the reference of its end-effector pose. From then on each controller's translation and rotation from its reference are applied to the end effector, and the gripper value passes through. A synchronization that ends without a fresh pose of each controller sent during it, or without the fresh state it needs, returns to `require_sync`. With `--track-on press` the trigger's positions swap: a synchronization lasts while it is released, and the arms track while it is held.
+
+In relative mode only the first synchronization takes the configuration from the arms; later ones keep the solved configuration, so re-clutching moves only the references. Holding `force_state_sync` during a synchronization takes it from the measured states again.
+
+Each change of `enable`, and its first value, resets the node to its initial configuration; while disabled the status is `inactive`.
+
+| Option | Purpose |
+|---|---|
+| `--target-mode` | `absolute` (default) or `relative`. |
+| `--measured-state-timeout` | Lifetime of a state or a command, in seconds (default: 0.1). |
+| `--sync-trigger` | Relative mode: grip that is the sync trigger, `left` (default), `right`, or `both`. |
+| `--track-on` | Relative mode: `release` (default) synchronizes while the trigger is held and tracks from its release; `press` synchronizes while it is released and tracks while it is held. |
+| `--grip-engage-threshold`, `--grip-release-threshold` | Relative mode: grip values at which the trigger counts as pressed (default: 0.7) and as released (default: 0.5). |
+| `--relative-input-timeout` | Relative mode: lifetime of a controller pose when a synchronization ends, in seconds (default: 0.1). |
 
 ## Configuration
 

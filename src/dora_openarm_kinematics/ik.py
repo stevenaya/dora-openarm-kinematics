@@ -22,14 +22,26 @@ Pose convention:  float32[8] = [px, py, pz, qw, qx, qy, qz, gripper_angle]
 Inputs:
   target_right – [{"pose": float32[8]}]  right EE target pose + gripper angle
   target_left  – [{"pose": float32[8]}]  left  EE target pose + gripper angle
-  position     – [{"qpos": float32[16]}] current joint state right[8]+left[8]
-                 (optional sync)
-  Flat float32 arrays are also accepted for all inputs.
+  state_right, state_left     – optional [{"qpos": float32[8], ...}] measured
+                                arm state; connected, the IK configuration is
+                                taken from the arms at each synchronization
+  command_right, command_left – optional [{"qpos": float32[8]}] last command
+                                the arm took, preferred to the state
+  enable           – optional bool[1]; absent means enabled
+  grip_right, grip_left – float[1] grip values; the sync trigger of
+                          ``--target-mode relative``
+  force_state_sync – optional bool[1] button of ``--target-mode relative``;
+                     synchronize from the measured state
+  Flat float32 arrays are also accepted for targets, states and commands.
 
 Outputs:
   position_right – [{"qpos": float32[8]}] solved right arm joint angles
   position_left  – [{"qpos": float32[8]}] solved left arm joint angles
   status         – ["ready"] on startup
+  active         – bool[1], true while the arms follow the controllers
+  teleop_status  – inactive, require_sync, syncing, or tracking
+
+See teleop.py for when targets are solved and from which configuration.
 """
 
 from __future__ import annotations
@@ -49,8 +61,11 @@ from openarm_control import (
     setup_from_args,
 )
 
+from dora_openarm_kinematics.teleop import Teleop
+
 
 _QPOS_STRUCT_TYPE = pa.struct({"qpos": pa.list_(pa.float32())})
+_TARGET_SIDES = {"target_right": "right", "target_left": "left"}
 
 
 def build_qpos_output(qpos: np.ndarray) -> pa.Array:
@@ -69,6 +84,7 @@ def _run(args: argparse.Namespace) -> None:
     kin = Kinematics(setup_from_args(args), ik_params_from_args(args))
 
     node = dora.Node()
+    teleop = Teleop(kin, node, args)
     node.send_output("status", pa.array(["ready"]))
 
     for event in node:
@@ -76,48 +92,31 @@ def _run(args: argparse.Namespace) -> None:
             continue
 
         eid = event["id"]
+        now = time.monotonic()
 
-        if eid == "position":
-            values = extract_values(event["value"], "qpos")
-            if values.shape == (16,):
-                kin.sync(values)
+        if teleop.handle(event, now):
             continue
 
-        if eid == "target_right" and "right" in kin.setup.sides:
-            values = extract_values(event["value"], "pose")
-            if values.shape != (8,):
-                print(
-                    f"Warning: expected target_right[8], got {values.shape}. Skipping."
-                )
-                continue
-            pose = values[:7]
-            gripper_angle = values[7]
-            kin.set_target("right", pose)
-            kin.set_gripper("right", gripper_angle)
-
-        elif eid == "target_left" and "left" in kin.setup.sides:
-            values = extract_values(event["value"], "pose")
-            if values.shape != (8,):
-                print(
-                    f"Warning: expected target_left[8], got {values.shape}. Skipping."
-                )
-                continue
-            pose = values[:7]
-            gripper_angle = values[7]
-            kin.set_target("left", pose)
-            kin.set_gripper("left", gripper_angle)
-
-        else:
+        side = _TARGET_SIDES.get(eid)
+        if side is None or side not in kin.setup.sides:
             continue
-
-        if not kin.ready():
+        values = extract_values(event["value"], "pose")
+        if values.shape != (8,):
+            print(f"Warning: expected {eid}[8], got {values.shape}. Skipping.")
             continue
+        targets = teleop.targets(side, values, now)
+        if targets is None:
+            continue
+        for target_side, pose in targets.items():
+            kin.set_target(target_side, pose[:7])
+            kin.set_gripper(target_side, pose[7])
 
+        teleop.before_solve(now)
         result = kin.solve()
         if result is None:
             continue
 
-        ts = {"timestamp": time.time_ns()}
+        ts = {"timestamp": time.time_ns(), **teleop.solved(result)}
         node.send_output("position_right", build_qpos_output(result[:8]), ts)
         node.send_output("position_left", build_qpos_output(result[8:16]), ts)
 
@@ -129,6 +128,60 @@ def main() -> None:
     )
     register_common_args(parser)
     register_ik_args(parser)
+    parser.add_argument(
+        "--target-mode",
+        choices=("absolute", "relative"),
+        default="absolute",
+        help=(
+            "absolute: the controllers' poses are the targets. relative: the "
+            "controllers' motion since the sync trigger was released is the "
+            "targets' (default: absolute)"
+        ),
+    )
+    parser.add_argument(
+        "--measured-state-timeout",
+        type=float,
+        default=0.1,
+        help="Lifetime of a measured state or a command, in seconds (default: 0.1)",
+    )
+    relative = parser.add_argument_group("relative target mode")
+    relative.add_argument(
+        "--sync-trigger",
+        choices=("left", "right", "both"),
+        default="left",
+        help="Grip(s) that are the sync trigger (default: left)",
+    )
+    relative.add_argument(
+        "--track-on",
+        choices=("release", "press"),
+        default="release",
+        help=(
+            "release: synchronize while the trigger is held and track from its "
+            "release. press: synchronize while it is released and track while "
+            "it is held (default: release)"
+        ),
+    )
+    relative.add_argument(
+        "--grip-engage-threshold",
+        type=float,
+        default=0.7,
+        help="Grip value from which the trigger is pressed (default: 0.7)",
+    )
+    relative.add_argument(
+        "--grip-release-threshold",
+        type=float,
+        default=0.5,
+        help="Grip value down to which the trigger is released (default: 0.5)",
+    )
+    relative.add_argument(
+        "--relative-input-timeout",
+        type=float,
+        default=0.1,
+        help=(
+            "Lifetime of a controller pose when a synchronization ends, "
+            "in seconds (default: 0.1)"
+        ),
+    )
     args = parser.parse_args()
     _run(args)
 
