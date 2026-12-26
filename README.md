@@ -33,9 +33,11 @@ Solves joint angles from EE pose targets using mink's QP-based differential IK. 
 | | |
 |---|---|
 | **Inputs** | `target_right`, `target_left` `[{"pose": float32[8]}]` — `[px, py, pz, qw, qx, qy, qz, gripper_value]` (flat arrays also accepted); optional `state_right`, `state_left` `[{"qpos": float32[8], ...}]` — measured arm state; optional `command_right`, `command_left` `[{"qpos": float32[8]}]` — the last command each arm took; optional `enable` `bool[1]`; `grip_right`, `grip_left` `float32[1]` and optional `force_state_sync` `bool[1]` — relative target mode only |
-| **Outputs** | `position_right`, `position_left` `[{"qpos": float32[8]}]`; `active` `bool[1]` — true while the arms follow the controllers; `teleop_status` `string[1]` — `inactive`, `require_sync`, `syncing`, or `tracking` |
+| **Outputs** | `position_right`, `position_left` `[{"qpos": float32[8]}]`; `solver_target_right`, `solver_target_left` `[{"pose": float32[8]}]` — the end-effector target given to the solver, `[px, py, pz, qw, qx, qy, qz, gripper_value]`; `active` `bool[1]` — true while the arms follow the controllers; `teleop_status` `string[1]` — `inactive`, `require_sync`, `syncing`, or `tracking` |
 
 The node emits `status: ["ready"]` at startup. No `tick` input is needed. Limits use the internal IK configuration, and the measured state while `state_*` is connected and fresh.
+
+Each solve whose solution is sent also sends the target of each arm that was given to the solver for that solve, as formed by `--target-mode` and in the frame of the target inputs. The target outputs are sent before the position outputs and carry the same metadata. No target is sent for an arm that is held, nor for a solve that fails.
 
 #### Synchronization and tracking
 

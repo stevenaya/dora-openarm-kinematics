@@ -37,6 +37,8 @@ Inputs:
 Outputs:
   position_right – [{"qpos": float32[8]}] solved right arm joint angles
   position_left  – [{"qpos": float32[8]}] solved left arm joint angles
+  solver_target_right – [{"pose": float32[8]}] right EE target given to the solver
+  solver_target_left  – [{"pose": float32[8]}] left  EE target given to the solver
   status         – ["ready"] on startup
   active         – bool[1], true while the arms follow the controllers
   teleop_status  – inactive, require_sync, syncing, or tracking
@@ -65,12 +67,18 @@ from dora_openarm_kinematics.teleop import Teleop
 
 
 _QPOS_STRUCT_TYPE = pa.struct({"qpos": pa.list_(pa.float32())})
+_POSE_STRUCT_TYPE = pa.struct({"pose": pa.list_(pa.float32())})
 _TARGET_SIDES = {"target_right": "right", "target_left": "left"}
 
 
 def build_qpos_output(qpos: np.ndarray) -> pa.Array:
     """Wrap joint angles as a length-1 StructArray: [{"qpos": [...]}]."""
     return pa.array([{"qpos": qpos}], type=_QPOS_STRUCT_TYPE)
+
+
+def build_pose_output(pose: np.ndarray) -> pa.Array:
+    """Wrap a pose array as a length-1 StructArray: [{"pose": [...]}]."""
+    return pa.array([{"pose": pose}], type=_POSE_STRUCT_TYPE)
 
 
 def extract_values(value: pa.Array, key: str) -> np.ndarray:
@@ -117,6 +125,11 @@ def _run(args: argparse.Namespace) -> None:
             continue
 
         ts = {"timestamp": time.time_ns(), **teleop.solved(result)}
+        # What this solve was given, then what it gave.
+        for target_side, pose in targets.items():
+            node.send_output(
+                f"solver_target_{target_side}", build_pose_output(pose), ts
+            )
         node.send_output("position_right", build_qpos_output(result[:8]), ts)
         node.send_output("position_left", build_qpos_output(result[8:16]), ts)
 
