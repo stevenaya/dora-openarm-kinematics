@@ -15,6 +15,7 @@
 """Tests for when the IK node solves, from which configuration, and what."""
 
 import argparse
+import itertools
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -78,6 +79,8 @@ class _FakeNode:
 
 
 class _FakeKinematics:
+    solution: np.ndarray | None = _SOLUTION
+
     def __init__(self) -> None:
         self.setup = SimpleNamespace(
             sides=["right", "left"],
@@ -89,6 +92,10 @@ class _FakeKinematics:
         self.targets: dict[str, np.ndarray] = {}
         self.synced: list[list[float]] = []
         self.solved: list[dict[str, list[float]]] = []
+        # For each solve, the pose and gripper value set since the one before.
+        self.given: list[dict[str, list[float]]] = []
+        self._poses: dict[str, list[float]] = {}
+        self._grippers: dict[str, float] = {}
 
     def sync(self, qpos: np.ndarray) -> None:
         self.synced.append(np.asarray(qpos).tolist())
@@ -98,9 +105,10 @@ class _FakeKinematics:
 
     def set_target(self, side: str, pose: np.ndarray) -> None:
         self.targets[side] = np.asarray(pose)
+        self._poses[side] = np.asarray(pose).tolist()
 
     def set_gripper(self, side: str, value: float) -> None:
-        pass
+        self._grippers[side] = float(value)
 
     def update_measured_state(self, qpos: np.ndarray) -> None:
         pass
@@ -108,11 +116,15 @@ class _FakeKinematics:
     def clear_measured_state(self) -> None:
         pass
 
-    def solve(self) -> np.ndarray:
+    def solve(self) -> np.ndarray | None:
         self.solved.append(
             {side: np.round(pose, 6).tolist() for side, pose in self.targets.items()}
         )
-        return _SOLUTION
+        self.given.append(
+            {side: [*pose, self._grippers[side]] for side, pose in self._poses.items()}
+        )
+        self._poses, self._grippers = {}, {}
+        return self.solution
 
 
 def _run(
@@ -151,7 +163,8 @@ def _run(
         mock.patch.object(ik, "ik_params_from_args"),
         mock.patch.object(ik.dora, "Node", return_value=node),
         mock.patch.object(ik.time, "monotonic", side_effect=times),
-        mock.patch.object(ik.time, "time_ns", return_value=123),
+        # Each solve has a timestamp of its own.
+        mock.patch.object(ik.time, "time_ns", side_effect=itertools.count(1)),
     ):
         ik._run(args)
     return kinematics, node
@@ -293,6 +306,89 @@ class WithTriggerTest(unittest.TestCase):
             node.sent("teleop_status")[2:],
             ["tracking", "require_sync", "syncing", "tracking"],
         )
+
+
+def _float32(pose: list[float]) -> list[float]:
+    """`pose` as it reads once sent as float32."""
+    return np.array(pose, dtype=np.float32).tolist()
+
+
+class TargetOutputTest(unittest.TestCase):
+    """Each solve sends the targets it was given with the positions it gave."""
+
+    @staticmethod
+    def sent(node) -> list:
+        """Return the target and position outputs, in the order sent."""
+        return [
+            output
+            for output in node.outputs
+            if output[0].startswith(("solver_target_", "position_"))
+        ]
+
+    def assert_targets_sent_with_positions(self, kinematics, node) -> None:
+        """For each solve: its arms' targets, then the positions, one metadata."""
+        expected = []
+        for number, given in enumerate(kinematics.given, start=1):
+            metadata = {"timestamp": number, "start_epoch": 3}
+            for side, pose in given.items():
+                expected.append((f"solver_target_{side}", {"pose": pose}, metadata))
+            for side, arm in (("right", slice(0, 8)), ("left", slice(8, 16))):
+                qpos = {"qpos": _SOLUTION[arm].tolist()}
+                expected.append((f"position_{side}", qpos, metadata))
+        self.assertEqual(self.sent(node), expected)
+
+    def test_absolute_target_is_the_pose_of_each_controller_that_is_followed(
+        self,
+    ) -> None:
+        """With its gripper value; a held arm was given none, and sends none."""
+        kinematics, node = _run(
+            [
+                *_arms("state", 0.0, start_epoch=3),
+                _target("right", _RIGHT),
+                _target("left", _LEFT),
+                _target("left", _LEFT_MOVED),
+                # The right controller stops: its arm is held.
+                0.1,
+                _target("left", _LEFT_MOVED),
+            ]
+        )
+
+        self.assertEqual(
+            kinematics.given,
+            [
+                {"right": _float32(_RIGHT), "left": _float32(_LEFT)},
+                {"left": _float32(_LEFT_MOVED)},
+            ],
+        )
+        self.assert_targets_sent_with_positions(kinematics, node)
+
+    def test_relative_target_is_the_one_computed_from_the_controllers_motion(
+        self,
+    ) -> None:
+        """Not the pose of the controller."""
+        kinematics, node = _run(
+            [
+                _grip(0.0),
+                *_arms("state", 0.0, start_epoch=3),
+                *_clutch_cycle(),
+                _target("right", _RIGHT_MOVED),
+                _target("left", _LEFT_MOVED),
+            ],
+            target_mode="relative",
+            sync_trigger="left",
+        )
+
+        (given,) = kinematics.given
+        self.assertNotEqual(given["right"], _float32(_RIGHT_MOVED))
+        self.assert_targets_sent_with_positions(kinematics, node)
+
+    def test_no_target_is_sent_when_the_solver_finds_no_solution(self) -> None:
+        """Nor a position."""
+        with mock.patch.object(_FakeKinematics, "solution", None):
+            kinematics, node = _run([_target("right", _RIGHT), _target("left", _LEFT)])
+
+        self.assertEqual(len(kinematics.given), 1)
+        self.assertEqual(self.sent(node), [])
 
 
 if __name__ == "__main__":
