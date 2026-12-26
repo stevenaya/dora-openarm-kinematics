@@ -35,6 +35,7 @@ eight values per arm: joints 1 to 7, followed by the gripper.
 | input | `grip_right`, `grip_left` | With a sync trigger. `float32[1]`, from 0 (released) to 1 (pressed). |
 | input | `force_state_sync` | Optional. `bool[1]`: the state of a button. |
 | output | `position_right`, `position_left` | `[{"qpos": float32[8]}]`: the solved joint positions. |
+| output | `solver_target_right`, `solver_target_left` | `[{"pose": float32[8]}]`: the target given to the solver for an arm (4.3) and its gripper value. |
 | output | `status` | `["ready"]`, once at startup. |
 | output | `active` | `bool[1]`: true while the status is `tracking`. Sent at startup and whenever it changes. |
 | output | `teleop_status` | `inactive`, `require_sync`, `syncing` or `tracking`. Sent at startup and whenever it changes. |
@@ -44,8 +45,8 @@ Metadata read and written by the node:
 | Message | Key | Meaning |
 | --- | --- | --- |
 | `state_*`, `command_*` | `start_epoch` | Read. The count of the arms' starts to which the message belongs (section 6). |
-| `position_*` | `start_epoch` | Written once one has been received: the start for which the solution was computed. |
-| `position_*` | `timestamp` | Written: the time at which the solution was sent, in Unix nanoseconds. |
+| `position_*`, `solver_target_*` | `start_epoch` | Written once one has been received: the start for which the solution was computed. |
+| `position_*`, `solver_target_*` | `timestamp` | Written: the time at which the solution was sent, in Unix nanoseconds. |
 
 ```js
 // position_right while tracking, the arms at their third start
@@ -75,7 +76,8 @@ The node is a single thread that processes one input at a time.
 - A controller pose is stored. A solve is performed when the status is
   `tracking` and every controller whose arm is not held (4.4) has sent a pose
   since the previous solve: the node sets those arms' targets and gripper
-  values, solves once, and sends both positions.
+  values, solves once, and sends the target of each of those arms, then both
+  positions. A solve without a solution sends neither.
 
 Positions are therefore sent at the rate at which complete sets of poses
 arrive, and each solve uses the most recent state and command received before
@@ -286,6 +288,6 @@ keyframe: the next synchronization takes the arms' configuration first.
 | --- | --- |
 | `test_relative_target.py` | the targets of 5.2: one worked case |
 | `test_clutch.py` | the trigger: thresholds, a grip held from the start, `force_state_sync`, `--track-on press` |
-| `test_ik.py` | the node's loop with the session, on a scripted Dora node and kinematics: fresh poses at the start, the sources of the configuration, a restart of the arms, interrupted poses without and with a sync trigger, relative targets across two synchronizations |
+| `test_ik.py` | the node's loop with the session, on a scripted Dora node and kinematics: fresh poses at the start, the sources of the configuration, a restart of the arms, interrupted poses without and with a sync trigger, relative targets across two synchronizations, the target outputs in both target modes |
 
 Run them with `pytest tests`.
